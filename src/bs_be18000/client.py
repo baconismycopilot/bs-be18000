@@ -10,7 +10,9 @@ commands to `applyapp.cgi` to trigger actions like a reboot.
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
+import ssl
 import string
 from collections.abc import Sequence
 from typing import Any, Self, cast
@@ -18,10 +20,21 @@ from typing import Any, Self, cast
 import httpx
 
 from bs_be18000 import endpoints
-from bs_be18000.exceptions import AuthenticationError, RequestError
+from bs_be18000.exceptions import AuthenticationError, InvalidArgumentError, RequestError
 from bs_be18000.models import Client, DeviceInfo, WanStatus
 
 DEFAULT_TIMEOUT = 10.0
+
+# Hook calls are sent as `name(args);` in a query string, so these characters in a name or
+# argument would let one call smuggle extra calls into the same request.
+_HOOK_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HOOK_ARG_FORBIDDEN = frozenset("();")
+
+# Form fields that `run_service` sets itself and that extra fields must not override.
+_RESERVED_SERVICE_FIELDS = frozenset({"action_mode", "rc_service"})
+
+# The session cookie is named differently depending on whether the login came over HTTPS.
+_SESSION_COOKIES = ("asus_token", "asus_s_token")
 
 _ALPHANUMERIC = string.ascii_letters + string.digits
 
@@ -51,7 +64,17 @@ class RouterClient:
         with RouterClient("192.168.1.1", "admin", "hunter2") as router:
             print(router.get_device_info())
 
-    Routers ship a self-signed HTTPS certificate, so `verify_ssl` defaults to False.
+    Routers ship a self-signed HTTPS certificate, so `verify_ssl` defaults to False and the
+    connection is NOT protected against a man-in-the-middle. To verify it properly, pass
+    `ca_cert`: a PEM file holding the router's certificate (or the root CA that issued it),
+    which is then trusted and enforced. `verify_ssl=True` alone checks against the system CA
+    store, which only works for a publicly trusted certificate.
+
+    `port` defaults to the scheme's standard port (443 for HTTPS, 80 for HTTP). AsusWRT
+    routers often serve LAN HTTPS on 8443 instead; pass `port=8443` in that case.
+
+    Raises `InvalidArgumentError` for an out-of-range port, an unreadable `ca_cert`, or
+    `ca_cert`/`verify_ssl` combined with `use_ssl=False`.
     """
 
     def __init__(
@@ -62,23 +85,50 @@ class RouterClient:
         *,
         use_ssl: bool = True,
         verify_ssl: bool = False,
+        port: int | None = None,
+        ca_cert: str | None = None,
         timeout: float = DEFAULT_TIMEOUT,
     ) -> None:
         self._username = username
         self._password = password
+        if not use_ssl and (verify_ssl or ca_cert is not None):
+            raise InvalidArgumentError("ca_cert/verify_ssl require use_ssl=True")
         scheme = "https" if use_ssl else "http"
-        base_url = f"{scheme}://{host}"
+        standard_port = 443 if use_ssl else 80
+        if port is None:
+            port = standard_port
+        if not 1 <= port <= 65535:
+            raise InvalidArgumentError(f"Port must be between 1 and 65535, got {port}")
+        # IPv6 literals must be bracketed in a URL, or the port is parsed as part of the host.
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        # Omit the scheme's standard port: the router compares Referer against the host
+        # exactly, and rejects the session if it carries a redundant ":80".
+        base_url = f"{scheme}://{host}" if port == standard_port else f"{scheme}://{host}:{port}"
+        verify: bool | ssl.SSLContext = verify_ssl
+        if ca_cert is not None:
+            try:
+                verify = ssl.create_default_context(cafile=ca_cert)
+            except (OSError, ssl.SSLError) as exc:
+                raise InvalidArgumentError(
+                    f"Cannot load CA certificate {ca_cert!r}: {exc}"
+                ) from exc
         self._http = httpx.Client(
             base_url=base_url,
             # The router checks Referer as a lightweight CSRF guard on authenticated
             # endpoints, mirroring what its own web UI sends on every request.
             headers={"Referer": f"{base_url}/"},
-            verify=verify_ssl,
+            verify=verify,
             timeout=timeout,
         )
 
     def __enter__(self) -> Self:
-        self.login()
+        try:
+            self.login()
+        except BaseException:
+            # `__exit__` does not run when `__enter__` raises, so release the connection here.
+            self._http.close()
+            raise
         return self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -100,7 +150,8 @@ class RouterClient:
         fetch a one-time nonce from `get_Nonce.cgi`, then submit
         `sha256("user:nonce:password:cnonce")` as `login_authorization` to `login_v2.cgi`,
         mirroring what the router's own login page does (see `Main_Login.asp`'s `login()`).
-        On success the token comes back as `Set-Cookie: asus_token=...`, not a JSON body.
+        On success the token comes back as a `Set-Cookie` header, not a JSON body: named
+        `asus_token` over HTTP, but `asus_s_token` over HTTPS.
         """
         request_id = _random_string(10)
         nonce_response = self._post(endpoints.NONCE, json={"id": request_id})
@@ -125,7 +176,7 @@ class RouterClient:
             "login_captcha": "",
         }
         response = self._post(endpoints.LOGIN, payload)
-        if not response.cookies.get("asus_token"):
+        if not any(response.cookies.get(name) for name in _SESSION_COOKIES):
             raise AuthenticationError(f"Login failed for user {self._username!r}")
 
     def logout(self) -> None:
@@ -146,7 +197,17 @@ class RouterClient:
         `[("nvram_get", "productid"), ("nvram_get", "firmver")]` becomes the query string
         `?hook=nvram_get(productid);nvram_get(firmver);`. Repeating a function name (as
         above) is fine — `nvram_get` in particular only ever takes one variable per call.
+
+        Raises `InvalidArgumentError` if a name is not a plain identifier or an argument
+        contains `(`, `)` or `;`, since those would inject extra hook calls.
         """
+        for name, args in calls:
+            if not _HOOK_NAME.match(name):
+                raise InvalidArgumentError(f"Invalid hook function name: {name!r}")
+            if _HOOK_ARG_FORBIDDEN.intersection(args):
+                raise InvalidArgumentError(
+                    f"Hook argument must not contain '(', ')' or ';': {args!r}"
+                )
         request = "".join(f"{name}({args});" for name, args in calls)
         response = self._get(endpoints.HOOK, {"hook": request})
         return cast(dict[str, Any], _parse_json(response))
@@ -156,8 +217,15 @@ class RouterClient:
         result = self.query_hooks([("nvram_get", key) for key in keys])
         return {key: result.get(key, "") for key in keys}
 
-    def run_service(self, service: str, **extra: str) -> dict[str, Any]:
-        """Trigger an AsusWRT `rc_service` action, e.g. "reboot" or "restart_wireless"."""
+    def run_service(self, service: str, /, **extra: str) -> dict[str, Any]:
+        """Trigger an AsusWRT `rc_service` action, e.g. "reboot" or "restart_wireless".
+
+        `extra` adds form fields to the request. It must not contain `action_mode` or
+        `rc_service`, which this method sets itself.
+        """
+        reserved = _RESERVED_SERVICE_FIELDS.intersection(extra)
+        if reserved:
+            raise InvalidArgumentError(f"Reserved form fields: {', '.join(sorted(reserved))}")
         payload = {"action_mode": "apply", "rc_service": service, **extra}
         response = self._post(endpoints.APPLY, payload)
         return cast(dict[str, Any], _parse_json(response))
