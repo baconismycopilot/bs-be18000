@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -19,17 +20,15 @@ from bs_be18000.exceptions import AsusRouterError
 class Connection:
     """Everything needed to open a `RouterClient`, resolved once at CLI startup.
 
-    `host`/`username`/`password` are left unvalidated here (and password unprompted) so that
-    `--help` works anywhere in the command tree without demanding credentials first. They're
-    only required once a command actually needs to talk to the router — see `_router` below.
+    `host`/`username` are left unvalidated here (and the password unprompted) so that `--help`
+    works anywhere in the command tree without demanding credentials first. They're only
+    required once a command actually needs to talk to the router — see `_router` below.
     """
 
     host: str | None
     username: str | None
-    password: str | None
     use_ssl: bool
     port: int | None
-    verify_ssl: bool
     ca_cert: str | None
     as_json: bool
 
@@ -37,24 +36,13 @@ class Connection:
 @click.group()
 @click.option("-H", "--host", envvar="BS_BE18000_HOST", help="Router hostname or IP.")
 @click.option("-u", "--username", envvar="BS_BE18000_USERNAME", help="Router admin username.")
-@click.option(
-    "-p",
-    "--password",
-    envvar="BS_BE18000_PASSWORD",
-    help="Router admin password. Prompted for if not set via flag or $BS_BE18000_PASSWORD.",
-)
 @click.option("--ssl/--no-ssl", "use_ssl", default=True, help="Connect over HTTPS.")
 @click.option(
     "-P",
     "--port",
-    type=int,
+    type=click.IntRange(1, 65535),
     envvar="BS_BE18000_PORT",
-    help="Router web port (default: 8443 for HTTPS, 80 for HTTP).",
-)
-@click.option(
-    "--verify-ssl/--no-verify-ssl",
-    default=False,
-    help="Verify the router's TLS certificate (routers ship self-signed certs by default).",
+    help="Router web port (default: 443 for HTTPS, 80 for HTTP; many routers use 8443).",
 )
 @click.option(
     "--ca-cert",
@@ -62,23 +50,23 @@ class Connection:
     type=click.Path(exists=True, dir_okay=False),
     help="PEM file with the router's certificate (or its root CA) to trust; enables verification.",
 )
-@click.option(
-    "--json", "as_json", is_flag=True, help="Print raw JSON instead of formatted output."
-)
+@click.option("--json", "as_json", is_flag=True, help="Print raw JSON instead of formatted output.")
 @click.pass_context
 def cli(
     ctx: click.Context,
     host: str | None,
     username: str | None,
-    password: str | None,
     use_ssl: bool,
     port: int | None,
-    verify_ssl: bool,
     ca_cert: str | None,
     as_json: bool,
 ) -> None:
-    """Query and control an ASUS ROG Strix GS-BE18000 router."""
-    ctx.obj = Connection(host, username, password, use_ssl, port, verify_ssl, ca_cert, as_json)
+    """Query and control an ASUS ROG Strix GS-BE18000 router.
+
+    The password is read from $BS_BE18000_PASSWORD, or prompted for. It is never accepted as a
+    flag, because flags are visible in the process list and shell history.
+    """
+    ctx.obj = Connection(host, username, use_ssl, port, ca_cert, as_json)
 
 
 def _require(value: str | None, message: str) -> str:
@@ -96,14 +84,21 @@ def _router(ctx: click.Context) -> Iterator[RouterClient]:
         connection.username,
         "Missing router username: pass --username or set BS_BE18000_USERNAME.",
     )
-    password = connection.password or click.prompt("Password", hide_input=True)
+    password = os.environ.get("BS_BE18000_PASSWORD") or click.prompt("Password", hide_input=True)
+    if not connection.use_ssl:
+        click.echo(
+            "Warning: plain HTTP; login hash and session cookie are sent unencrypted.", err=True
+        )
+    elif connection.ca_cert is None:
+        click.echo(
+            "Warning: router TLS certificate not verified; pass --ca-cert to verify.", err=True
+        )
     try:
         with RouterClient(
             host,
             username,
             password,
             use_ssl=connection.use_ssl,
-            verify_ssl=connection.verify_ssl,
             ca_cert=connection.ca_cert,
             port=connection.port,
         ) as router:
@@ -248,6 +243,8 @@ def hook_run(ctx: click.Context, calls: tuple[str, ...]) -> None:
 
 def _parse_hook_call(call: str) -> tuple[str, str]:
     name, _, args = call.partition("=")
+    if not name:
+        raise click.BadParameter(f"missing function name in {call!r}", param_hint="CALLS")
     return name, args
 
 
@@ -271,7 +268,12 @@ def service() -> None:
 @click.pass_context
 def service_run(ctx: click.Context, name: str, extra_pairs: tuple[str, ...]) -> None:
     """Trigger an rc_service action by name, e.g. 'restart_qos'."""
-    extra = dict(pair.split("=", 1) for pair in extra_pairs)
+    extra: dict[str, str] = {}
+    for pair in extra_pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key:
+            raise click.BadParameter(f"expected KEY=VALUE, got {pair!r}", param_hint="--set")
+        extra[key] = value
     with _router(ctx) as router:
         result = router.run_service(name, **extra)
     _print_json(result)

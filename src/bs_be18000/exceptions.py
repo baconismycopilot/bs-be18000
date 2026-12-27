@@ -13,3 +13,7 @@ class AuthenticationError(AsusRouterError):
 
 class RequestError(AsusRouterError):
     """Raised when a request to the router fails or returns malformed data."""
+
+
+class InvalidArgumentError(AsusRouterError, ValueError):
+    """Raised when a connection setting or call argument is invalid or unsafe."""

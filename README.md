@@ -86,18 +86,27 @@ router.query_hooks([("nvram_get", "productid"), ("get_clientlist", "")])
 router.run_service("restart_qos")
 ```
 
+These escape hatches validate their input and raise `InvalidArgumentError` (also a
+`ValueError`) rather than send it: hook names must be plain identifiers, hook arguments must not
+contain `(`, `)` or `;`, and `run_service` extra fields must not override `action_mode` or
+`rc_service`. Bad connection settings (port out of range, unreadable `ca_cert`, `ca_cert` with
+`use_ssl=False`) raise the same error.
+
 ## CLI usage
 
-Credentials resolve from flags, then environment variables, then an interactive password
-prompt — nothing is ever written to disk. Set all three env vars once per shell session and
-every command below just works, with no re-entering the password each time:
+The host and username resolve from flags, then environment variables. The password comes only
+from `BS_BE18000_PASSWORD` or an interactive prompt; there is no password flag, because command
+line arguments are visible to other users in the process list and are saved in shell history.
+Nothing is ever written to disk.
+
+The prompt is the safest choice. To skip it for a shell session, set the variable without
+typing the password on the command line. Note that every program you start from that shell
+inherits it:
 
 ```
 export BS_BE18000_HOST=192.168.1.1
 export BS_BE18000_USERNAME=admin
-export BS_BE18000_PASSWORD=hunter2   # leading space keeps it out of shell history
-                                     # (bash/zsh with HISTCONTROL=ignorespace or
-                                     # HIST_IGNORE_SPACE set)
+read -rs BS_BE18000_PASSWORD && export BS_BE18000_PASSWORD   # type password, press Enter
 
 bs-be18000 device info
 bs-be18000 wan status
@@ -111,24 +120,39 @@ Run `bs-be18000 --help` or `bs-be18000 <command> --help` for the full command tr
 
 ### HTTPS and ports
 
-The CLI connects over HTTPS on port 8443 by default — the router's default HTTPS LAN port (not
-443). Use `--no-ssl` for plain HTTP (port 80), and `--port`/`BS_BE18000_PORT` if your router uses
-a different port. The library takes the same options: `RouterClient(..., use_ssl=True, port=None)`.
+The CLI connects over HTTPS on port 443 by default. Many AsusWRT routers serve LAN HTTPS on
+port 8443 instead; if so, pass `--port 8443` or set `BS_BE18000_PORT=8443`. Use `--no-ssl` for
+plain HTTP (port 80). The library takes the same options:
+`RouterClient(..., use_ssl=True, port=None)`.
 
-The router's certificate is self-signed, so by default it isn't verified. To verify it properly,
-export the router's certificate (PEM), then pass it with `--ca-cert` or `BS_BE18000_CA_CERT`
-(`ca_cert=` in the library). That certificate is then trusted and enforced. Only the certificate
-is needed, never the private key:
+The router's certificate is self-signed, so by default it isn't verified, and the CLI prints a
+warning to stderr. Without verification, anyone on your network who can intercept traffic can
+steal the session. To verify it properly, export the router's certificate (PEM), then pass it
+with `--ca-cert` or `BS_BE18000_CA_CERT` (`ca_cert=` in the library). That certificate is then
+trusted and enforced. Only the certificate is needed, never the private key:
 
 ```
 export BS_BE18000_CA_CERT=~/.config/bs-be18000/router-cert.pem
 ```
 
 The certificate covers the router's LAN IP and `router.asus.com`, so connect using one of those.
+If the router uses a publicly trusted certificate (for example Let's Encrypt on its DDNS name),
+point `--ca-cert` at your system CA bundle, such as `/etc/ssl/certs/ca-certificates.crt`.
 
-If HTTPS connections are refused, the router probably only allows HTTP for LAN access. In its web
-UI, go to Administration → System → Local Access Config, set **Authentication Method** to
-**HTTPS** or **BOTH**, and check that the HTTPS LAN port matches `--port` (8443 by default).
+`--no-ssl` also prints a warning: over plain HTTP the login hash and session cookie are sent
+unencrypted. `--ca-cert` together with `--no-ssl` is an error.
+
+If HTTPS connections are refused, the router probably only allows HTTP for LAN access, or uses
+a different port. In its web UI, go to Administration → System → Local Access Config, set
+**Authentication Method** to **HTTPS** or **BOTH**, and check that the HTTPS LAN port matches
+`--port` (443 by default).
+
+### Breaking changes in 0.2.0
+
+- `--use-ssl/--no-use-ssl` is now `--ssl/--no-ssl`.
+- `-p/--password` is removed. Use `BS_BE18000_PASSWORD` or the prompt.
+- `--verify-ssl/--no-verify-ssl` is removed from the CLI. Use `--ca-cert`.
+- `RouterClient.run_service` takes `service` as a positional-only argument.
 
 ## Development
 
@@ -136,4 +160,14 @@ UI, go to Administration → System → Local Access Config, set **Authenticatio
 uv run pytest       # unit tests, router HTTP calls mocked with respx
 uv run ruff check .
 uv run mypy src tests
+```
+
+## Releasing
+
+CI runs tests on every pull request and push to `main`. Publishing to PyPI happens only for a
+version tag that matches `version` in `pyproject.toml`:
+
+```
+git tag v0.2.0
+git push origin v0.2.0
 ```
